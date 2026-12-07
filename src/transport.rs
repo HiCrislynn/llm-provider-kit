@@ -6,6 +6,7 @@
 //! parser of the protocol the endpoint speaks. No async runtime: ureq plus
 //! threads, matching the rest of the crate.
 
+use crate::twins::Twins;
 use crate::{anthropic, chat, responses, Protocol, Usage, WireEvent};
 use serde_json::Value;
 use std::{
@@ -70,6 +71,11 @@ pub struct RequestError {
     pub message: String,
     /// The server's Retry-After, when it sent one.
     pub retry_after: Option<Duration>,
+    /// The host failed, not the server behind it: no connection or answer
+    /// (DNS, connect, TLS, a timeout), or a gateway error page in front of
+    /// the server (a CDN's 502/503/504/52x that is not the server's JSON).
+    /// Such a request can go to a twin host (see [`Twins`]).
+    pub host_failure: bool,
 }
 
 impl std::fmt::Display for RequestError {
@@ -138,6 +144,8 @@ pub struct Client {
     turn_state: Arc<OnceLock<String>>,
     /// Set by the request's owner to stop it (see `set_interrupt`).
     interrupt: Option<Arc<AtomicBool>>,
+    /// Hosts a request may move between (see `set_twin_hosts`).
+    twins: Twins,
 }
 
 impl Client {
@@ -153,6 +161,7 @@ impl Client {
             headers: Arc::new(config.headers),
             turn_state: Arc::new(OnceLock::new()),
             interrupt: None,
+            twins: Twins::default(),
         }
     }
 
@@ -173,13 +182,32 @@ impl Client {
             .is_some_and(|flag| flag.load(Ordering::SeqCst))
     }
 
-    /// One attempt, with the client's read timeout. Retry policy belongs to
-    /// the caller so a one-shot probe can fail fast. With an interrupt flag
-    /// (`set_interrupt`) the request runs on a thread of its own, so that
-    /// setting the flag ends the wait for it at once (connecting, sending,
-    /// the response head); the abandoned request ends on its own and its
-    /// response is dropped unread.
+    /// Hosts this client's requests may move between (see [`Twins`]): a
+    /// request whose host does not answer goes to the same path on the twin,
+    /// and later requests follow. Clones made afterwards keep them.
+    pub fn set_twin_hosts(&mut self, twins: Twins) {
+        self.twins = twins;
+    }
+
+    /// One attempt, with the client's read timeout, at `url` or its twin
+    /// host while that host is switched over (see [`Twins::route`]). Retry
+    /// policy belongs to the caller so a one-shot probe can fail fast. With
+    /// an interrupt flag (`set_interrupt`) the request runs on a thread of
+    /// its own, so that setting the flag ends the wait for it at once
+    /// (connecting, sending, the response head); the abandoned request ends
+    /// on its own and its response is dropped unread.
     pub fn send(
+        &self,
+        protocol: Protocol,
+        url: &str,
+        body: &Value,
+        read_timeout: Duration,
+    ) -> Result<ureq::Response, RequestError> {
+        self.send_at(protocol, &self.twins.route(url), body, read_timeout)
+    }
+
+    /// `send` to exactly `url`.
+    fn send_at(
         &self,
         protocol: Protocol,
         url: &str,
@@ -219,6 +247,7 @@ impl Client {
                         status: None,
                         message: "the request ended without an answer".to_string(),
                         retry_after: None,
+                        host_failure: false,
                     });
                 }
             }
@@ -298,24 +327,26 @@ impl Client {
         read_timeout: Duration,
         emit: &mut impl FnMut(StreamEvent) -> Result<(), String>,
     ) -> Result<ureq::Response, String> {
-        let max_attempts = self.max_attempts();
-        for attempt in 1..=max_attempts {
-            match self.send(protocol, url, body, read_timeout) {
+        let mut tries = Tries::new(self, url);
+        loop {
+            match self.send_at(protocol, &tries.url, body, read_timeout) {
                 Ok(response) => return Ok(response),
                 Err(_) if self.interrupted() => return Err(INTERRUPTED.to_string()),
-                Err(error) if attempt < max_attempts && error.is_retryable() => {
-                    self.wait_to_retry(
-                        attempt,
-                        max_attempts,
+                Err(error) => {
+                    let host = error.host_failure;
+                    if !tries.again(
+                        self,
+                        host,
+                        error.is_retryable(),
                         &error.message,
                         error.retry_after,
                         emit,
-                    )?;
+                    )? {
+                        return Err(error.message);
+                    }
                 }
-                Err(error) => return Err(error.message),
             }
         }
-        unreachable!("retry loop always returns a response or error")
     }
 
     /// A response's body for reading: with an interrupt flag, read on a
@@ -347,6 +378,11 @@ impl Client {
             reason: reason.to_string(),
             delay_ms: delay.as_millis() as u64,
         })?;
+        self.sleep(delay)
+    }
+
+    /// Waits `delay`, cut short by the interrupt flag.
+    fn sleep(&self, delay: Duration) -> Result<(), String> {
         let Some(flag) = &self.interrupt else {
             thread::sleep(delay);
             return Ok(());
@@ -375,24 +411,27 @@ impl Client {
         read_timeout: Duration,
         emit: &mut impl FnMut(StreamEvent) -> Result<(), String>,
     ) -> Result<Vec<Value>, String> {
-        let max_attempts = self.max_attempts();
-        for attempt in 1..=max_attempts {
+        let mut tries = Tries::new(self, url);
+        loop {
             // Single send per attempt: this loop owns all retries, so send and
             // stream failures cannot multiply into nested retry rounds.
-            let response = match self.send(protocol, url, body, read_timeout) {
+            let response = match self.send_at(protocol, &tries.url, body, read_timeout) {
                 Ok(response) => response,
                 Err(_) if self.interrupted() => return Err(INTERRUPTED.to_string()),
-                Err(error) if attempt < max_attempts && error.is_retryable() => {
-                    self.wait_to_retry(
-                        attempt,
-                        max_attempts,
+                Err(error) => {
+                    let host = error.host_failure;
+                    if tries.again(
+                        self,
+                        host,
+                        error.is_retryable(),
                         &error.message,
                         error.retry_after,
                         emit,
-                    )?;
-                    continue;
+                    )? {
+                        continue;
+                    }
+                    return Err(error.message);
                 }
-                Err(error) => return Err(error.message),
             };
             emit(StreamEvent::Connected)?;
             let content_type = response
@@ -418,23 +457,31 @@ impl Client {
                 let body = match body(&mut reader) {
                     Ok(body) => body,
                     Err(_) if self.interrupted() => return Err(INTERRUPTED.to_string()),
-                    Err(error) if attempt < max_attempts => {
-                        self.wait_to_retry(attempt, max_attempts, &error, None, emit)?;
-                        continue;
+                    Err(error) => {
+                        if tries.again(self, true, true, &error, None, emit)? {
+                            continue;
+                        }
+                        return Err(error);
                     }
-                    Err(error) => return Err(error),
                 };
-                return Err(non_json_response_error(protocol, url, &content_type, &body));
+                let error = non_json_response_error(protocol, &tries.url, &content_type, &body);
+                // A page in front of the server (a CDN's) is the host's
+                // failure: its twin is tried, nothing else is.
+                if tries.again(self, true, false, &error, None, emit)? {
+                    continue;
+                }
+                return Err(error);
             }
             if kind == BodyKind::Json {
                 let body = match body(&mut reader) {
                     Ok(body) => body,
                     Err(_) if self.interrupted() => return Err(INTERRUPTED.to_string()),
-                    Err(error) if attempt < max_attempts => {
-                        self.wait_to_retry(attempt, max_attempts, &error, None, emit)?;
-                        continue;
+                    Err(error) => {
+                        if tries.again(self, true, true, &error, None, emit)? {
+                            continue;
+                        }
+                        return Err(error);
                     }
-                    Err(error) => return Err(error),
                 };
                 let value =
                     serde_json::from_str::<Value>(&body).map_err(|error| error.to_string())?;
@@ -476,8 +523,14 @@ impl Client {
                     return Ok(output_items);
                 }
                 Err(_) if self.interrupted() => return Err(INTERRUPTED.to_string()),
-                Err(error) if attempt < max_attempts && is_retryable_stream_error(&error) => {
-                    self.wait_to_retry(attempt, max_attempts, &error, None, emit)?;
+                Err(error) if is_retryable_stream_error(&error) => {
+                    // A dropped or cut stream is the connection's failure; an
+                    // error event the server sent is not the host's.
+                    let host = is_stream_decode_error(&error);
+                    if tries.again(self, host, true, &error, None, emit)? {
+                        continue;
+                    }
+                    return Err(error);
                 }
                 Err(error) => {
                     // A reply without an answer still spent its tokens.
@@ -492,7 +545,6 @@ impl Client {
                 }
             }
         }
-        unreachable!("streaming retry loop always returns")
     }
 
     /// Reads a response body as text: streamed deltas are forwarded to `emit`
@@ -764,6 +816,7 @@ fn interrupted_request() -> RequestError {
         status: None,
         message: INTERRUPTED.to_string(),
         retry_after: None,
+        host_failure: false,
     }
 }
 
@@ -896,11 +949,16 @@ fn map_ureq_error(error: ureq::Error) -> RequestError {
     match error {
         ureq::Error::Status(code, response) => {
             let retry_after = retry_after(&response);
+            let content_type = response
+                .header("content-type")
+                .unwrap_or_default()
+                .to_ascii_lowercase();
             let body = response
                 .into_string()
                 .unwrap_or_else(|_| "<failed to read error body>".to_string());
             RequestError {
                 status: Some(code),
+                host_failure: is_gateway_error_page(code, &content_type, &body),
                 message: format!("LLM API returned HTTP {code}: {body}"),
                 retry_after,
             }
@@ -909,8 +967,89 @@ fn map_ureq_error(error: ureq::Error) -> RequestError {
             status: None,
             message: error.to_string(),
             retry_after: None,
+            host_failure: true,
         },
     }
+}
+
+/// A gateway's own error page in front of the server: a 502/503/504 or a
+/// CDN's 52x/530 whose body is not JSON. The server answers its errors in
+/// JSON (an upstream's 503 included), which a twin host would only repeat.
+fn is_gateway_error_page(code: u16, content_type: &str, body: &str) -> bool {
+    let gateway_status = matches!(code, 502..=504 | 520..=527 | 530);
+    let json = content_type.contains("json") || body.trim_start().starts_with('{');
+    gateway_status && !json
+}
+
+/// One request's attempts: how many are made and allowed, and the URL the
+/// next one goes to (the requested one, or the same path on its twin host).
+struct Tries<'a> {
+    requested: &'a str,
+    url: String,
+    attempt: usize,
+    max_attempts: usize,
+    switched: bool,
+}
+
+impl<'a> Tries<'a> {
+    fn new(client: &Client, requested: &'a str) -> Self {
+        Self {
+            requested,
+            url: client.twins.route(requested),
+            attempt: 1,
+            max_attempts: client.max_attempts(),
+            switched: false,
+        }
+    }
+
+    /// After a failed attempt: whether to make another, having announced it
+    /// and waited for it. A failure of the host (`host`) moves the request
+    /// to the twin host, when there is one; the first move of a request is
+    /// made at once and adds an attempt, so a host that does not answer
+    /// costs no backoff and a client without retries still tries the twin.
+    /// Otherwise a `retryable` failure is retried after the backoff while
+    /// attempts are left.
+    fn again(
+        &mut self,
+        client: &Client,
+        host: bool,
+        retryable: bool,
+        reason: &str,
+        retry_after: Option<Duration>,
+        emit: &mut impl FnMut(StreamEvent) -> Result<(), String>,
+    ) -> Result<bool, String> {
+        if host {
+            if let Some(next) = client.twins.fail(self.requested, &self.url) {
+                self.url = next;
+                if !self.switched {
+                    self.switched = true;
+                    self.max_attempts += 1;
+                    self.attempt += 1;
+                    emit(StreamEvent::Retrying {
+                        attempt: self.attempt,
+                        max_attempts: self.max_attempts,
+                        reason: format!("{reason} (switching to {})", origin_of(&self.url)),
+                        delay_ms: 0,
+                    })?;
+                    return Ok(true);
+                }
+            }
+        }
+        if !retryable || self.attempt >= self.max_attempts {
+            return Ok(false);
+        }
+        client.wait_to_retry(self.attempt, self.max_attempts, reason, retry_after, emit)?;
+        self.attempt += 1;
+        Ok(true)
+    }
+}
+
+/// `scheme://host[:port]` of a URL.
+fn origin_of(url: &str) -> &str {
+    let start = url.find("://").map_or(0, |at| at + 3);
+    url[start..]
+        .find('/')
+        .map_or(url, |end| &url[..start + end])
 }
 
 /// True for transport-level failures that occur while reading the streamed body
@@ -1579,6 +1718,141 @@ mod tests {
         assert!(items.is_empty());
     }
 
+    /// A `scheme://host:port` nothing listens on.
+    fn closed_host() -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        drop(listener);
+        format!("http://{addr}")
+    }
+
+    fn twin_client(primary: &str, twin: &str, retry_attempts: usize) -> Client {
+        let mut client = Client::new(ClientConfig {
+            retry_attempts,
+            ..test_config()
+        });
+        client.set_twin_hosts(Twins::new(&[(primary, twin)]));
+        client
+    }
+
+    fn ok_stream() -> String {
+        sse_response(concat!(
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"ok\"}\n\n",
+            "data: {\"type\":\"response.completed\",\"response\":{}}\n\n",
+        ))
+    }
+
+    /// A Retrying event: attempt, max attempts, reason, delay.
+    type Retry = (usize, usize, String, u64);
+
+    /// Streams one request; the deltas and the Retrying events it saw.
+    fn stream_once(client: &Client, url: &str) -> (Result<String, String>, Vec<Retry>) {
+        let (mut text, mut retries) = (String::new(), Vec::new());
+        let result = client.stream(
+            Protocol::OpenAiResponses,
+            url,
+            &serde_json::json!({ "model": "test" }),
+            Duration::from_secs(2),
+            &mut |event| {
+                match event {
+                    StreamEvent::Retrying {
+                        attempt,
+                        max_attempts,
+                        reason,
+                        delay_ms,
+                    } => retries.push((attempt, max_attempts, reason, delay_ms)),
+                    StreamEvent::Wire(WireEvent::Delta(delta)) => text.push_str(&delta),
+                    _ => {}
+                }
+                Ok(())
+            },
+        );
+        (result.map(|_| text), retries)
+    }
+
+    #[test]
+    fn a_host_that_does_not_answer_sends_the_request_and_the_next_ones_to_its_twin() {
+        let primary = closed_host();
+        let twin = serve(vec![ok_stream(), ok_stream()]);
+        // No retries configured: the twin is still tried, at once.
+        let client = twin_client(&primary, &twin, 0);
+        let url = format!("{primary}/v1/responses");
+        let (text, retries) = stream_once(&client, &url);
+        assert_eq!(text.as_deref(), Ok("ok"));
+        assert_eq!(retries.len(), 1, "{retries:?}");
+        let (attempt, max_attempts, reason, delay_ms) = &retries[0];
+        assert_eq!((*attempt, *max_attempts, *delay_ms), (2, 2, 0));
+        assert!(reason.contains(&format!("switching to {twin}")), "{reason}");
+        // Sticky: the next request goes to the twin without a failure.
+        let (text, retries) = stream_once(&client, &url);
+        assert_eq!(text.as_deref(), Ok("ok"));
+        assert!(retries.is_empty(), "{retries:?}");
+    }
+
+    #[test]
+    fn a_cdn_error_page_and_a_dropped_stream_move_to_the_twin() {
+        let page = "<html><body>502 Bad Gateway</body></html>";
+        let primary = serve(vec![format!(
+            "HTTP/1.1 502 Bad Gateway\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{page}",
+            page.len()
+        )]);
+        let twin = serve(vec![ok_stream()]);
+        let client = twin_client(&primary, &twin, 1);
+        let (text, retries) = stream_once(&client, &format!("{primary}/v1/responses"));
+        assert_eq!(text.as_deref(), Ok("ok"));
+        assert_eq!(retries.len(), 1, "{retries:?}");
+
+        // Headers came, then the connection closed mid-stream.
+        let cut = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"o\"}\n\n";
+        let primary = serve(vec![cut.to_string()]);
+        let twin = serve(vec![ok_stream()]);
+        let client = twin_client(&primary, &twin, 1);
+        let (text, retries) = stream_once(&client, &format!("{primary}/v1/messages"));
+        // The cut stream's delta was shown; the twin's answer follows.
+        assert_eq!(text.as_deref(), Ok("ook"));
+        assert_eq!(retries.len(), 1, "{retries:?}");
+        assert_eq!(retries[0].3, 0);
+    }
+
+    #[test]
+    fn the_servers_own_errors_stay_on_the_host() {
+        let primary = serve(vec![
+            "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: 36\r\nConnection: close\r\n\r\n{\"error\":{\"code\":\"model_not_found\"}}"
+                .to_string(),
+        ]);
+        // Were the twin tried, the error would be a connection failure.
+        let client = twin_client(&primary, &closed_host(), 1);
+        let (result, retries) = stream_once(&client, &format!("{primary}/v1/responses"));
+        let error = result.expect_err("404 fails");
+        assert!(error.contains("HTTP 404"), "{error}");
+        assert!(retries.is_empty(), "{retries:?}");
+
+        assert!(is_gateway_error_page(502, "text/html", "<html>"));
+        assert!(is_gateway_error_page(522, "", "error code: 522"));
+        assert!(is_gateway_error_page(
+            504,
+            "text/plain",
+            "upstream timed out"
+        ));
+        // The server's own 5xx answers are JSON; 500 and 4xx never move.
+        assert!(!is_gateway_error_page(503, "application/json", "{}"));
+        assert!(!is_gateway_error_page(
+            503,
+            "",
+            "{\"error\":{\"code\":\"no_healthy_upstream\"}}"
+        ));
+        assert!(!is_gateway_error_page(500, "text/html", "<html>"));
+        assert!(!is_gateway_error_page(429, "text/html", "<html>"));
+        assert_eq!(
+            origin_of("https://api.example.test/v1/x"),
+            "https://api.example.test"
+        );
+        assert_eq!(
+            origin_of("https://api.example.test"),
+            "https://api.example.test"
+        );
+    }
+
     #[test]
     fn client_errors_are_not_retried() {
         let base = serve(vec![
@@ -1636,6 +1910,7 @@ mod tests {
             status,
             message: String::new(),
             retry_after: None,
+            host_failure: false,
         };
         assert!(error(Some(500)).is_retryable());
         assert!(error(Some(429)).is_retryable());
@@ -1671,6 +1946,7 @@ mod tests {
             status: Some(429),
             message: String::new(),
             retry_after: Some(Duration::from_secs(3 * 3600)),
+            host_failure: false,
         };
         assert!(!limited.is_retryable());
         // A connection dropped while the stream is read.

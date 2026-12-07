@@ -17,7 +17,8 @@
 //! [`oauth`]. Credentials are returned to the caller; storing them is the
 //! caller's business. [`transport`] sends one request at a time over blocking
 //! HTTP (ureq + threads), retries transient failures, and decodes the response
-//! into unified [`WireEvent`]s.
+//! into unified [`WireEvent`]s; with [`twins`] it moves a request whose host
+//! does not answer to an equivalent host.
 //!
 //! Parsers read blocking SSE streams (no async runtime) and emit unified
 //! [`WireEvent`]s plus Responses-style output items, which is the canonical
@@ -35,6 +36,7 @@ pub mod omp;
 pub mod providers;
 pub mod responses;
 pub mod transport;
+pub mod twins;
 
 pub use providers::{templates, ModelTemplate, ProviderTemplate};
 
