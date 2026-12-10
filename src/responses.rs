@@ -417,8 +417,33 @@ fn sanitize_input_item(mut item: Value) -> Option<Value> {
         map.remove("id");
         map.remove("is_error");
         map.remove("reasoning_content");
+        drop_foreign_keys(map);
+        for parts in ["content", "summary", "output"] {
+            if let Some(Value::Array(parts)) = map.get_mut(parts) {
+                for part in parts {
+                    if let Value::Object(part) = part {
+                        drop_foreign_keys(part);
+                    }
+                }
+            }
+        }
     }
     Some(item)
+}
+
+/// Removes fields no Responses API defines. Every field the API names is
+/// lowercase snake_case; a key that is not one (`SSE-Keep-Alive`, seen on an
+/// output item a relay streamed) was added on the way, is replayed with the
+/// item on every later request, and the upstream rejects each of them with a
+/// bare 400 until the conversation drops the item.
+fn drop_foreign_keys(map: &mut serde_json::Map<String, Value>) {
+    map.retain(|key, _| is_api_field_name(key));
+}
+
+fn is_api_field_name(key: &str) -> bool {
+    let mut chars = key.chars();
+    chars.next().is_some_and(|c| c.is_ascii_lowercase())
+        && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
 }
 
 #[cfg(test)]
@@ -614,6 +639,81 @@ mod tests {
         assert_eq!(sanitized[0]["encrypted_content"], "enc");
         assert!(sanitized[1].get("id").is_none());
         assert_eq!(sanitized[1]["call_id"], "call_1");
+    }
+
+    #[test]
+    fn sanitizer_drops_fields_a_relay_added() {
+        // An assistant item as a relay streamed it back: replayed as is, the
+        // upstream answered every later request with a bare 400.
+        let sanitized = sanitize_input(vec![
+            json!({
+                "type": "message",
+                "role": "assistant",
+                "status": "completed",
+                "phase": "commentary",
+                "SSE-Keep-Alive": true,
+                "content": [{ "type": "output_text", "text": "on it", "annotations": [], "X-Trace": "t" }]
+            }),
+            json!({
+                "type": "reasoning",
+                "summary": [{ "type": "summary_text", "text": "plan", "Keep-Alive": 1 }],
+                "encrypted_content": "enc"
+            }),
+            json!({
+                "type": "function_call_output",
+                "call_id": "call_1",
+                "output": [{ "type": "input_text", "text": "ok", "SSE-Keep-Alive": true }]
+            }),
+        ]);
+
+        assert_eq!(
+            sanitized[0],
+            json!({
+                "type": "message",
+                "role": "assistant",
+                "status": "completed",
+                "phase": "commentary",
+                "content": [{ "type": "output_text", "text": "on it", "annotations": [] }]
+            })
+        );
+        assert_eq!(
+            sanitized[1]["summary"],
+            json!([{ "type": "summary_text", "text": "plan" }])
+        );
+        assert_eq!(sanitized[1]["encrypted_content"], "enc");
+        assert_eq!(
+            sanitized[2]["output"],
+            json!([{ "type": "input_text", "text": "ok" }])
+        );
+        // A plain string output is left as it is.
+        let text = sanitize_input(vec![json!({
+            "type": "function_call_output", "call_id": "c", "output": "Keep-Alive"
+        })]);
+        assert_eq!(text[0]["output"], "Keep-Alive");
+    }
+
+    #[test]
+    fn api_field_names_are_lowercase_snake_case() {
+        for key in [
+            "type",
+            "encrypted_content",
+            "call_id",
+            "x2",
+            "internal_chat_message_metadata_passthrough",
+        ] {
+            assert!(is_api_field_name(key), "{key}");
+        }
+        for key in [
+            "SSE-Keep-Alive",
+            "Keep-Alive",
+            "_private",
+            "",
+            "callId",
+            "a-b",
+            "1st",
+        ] {
+            assert!(!is_api_field_name(key), "{key}");
+        }
     }
 
     #[test]
