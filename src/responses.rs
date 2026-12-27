@@ -410,13 +410,22 @@ fn sanitize_input_item(mut item: Value) -> Option<Value> {
     }
     // Response item ids are service-owned metadata. Replaying them makes the
     // request prefix less stable and differs from Codex, which does not
-    // serialize ids back into Responses input. is_error is a local annotation
-    // for the Anthropic conversion, reasoning_content the thinking a Chat
-    // Completions answer came with; the Responses API rejects unknown fields.
+    // serialize ids back into Responses input — except `rs_gemini_call_*`,
+    // which binds Gemini encrypted thought signatures back to their tool calls.
+    // is_error is a local annotation for the Anthropic conversion,
+    // reasoning_content and reasoning_details come from Chat Completions; the
+    // Responses API rejects unknown fields.
     if let Value::Object(map) = &mut item {
-        map.remove("id");
+        let keep_id = map
+            .get("id")
+            .and_then(Value::as_str)
+            .is_some_and(|id| id.starts_with("rs_gemini_call_"));
+        if !keep_id {
+            map.remove("id");
+        }
         map.remove("is_error");
         map.remove("reasoning_content");
+        map.remove("reasoning_details");
         drop_foreign_keys(map);
         for parts in ["content", "summary", "output"] {
             if let Some(Value::Array(parts)) = map.get_mut(parts) {
@@ -737,11 +746,47 @@ mod tests {
             "call_id": "call_1",
             "name": "read",
             "arguments": "{}",
-            "reasoning_content": "check the file first"
+            "reasoning_content": "check the file first",
+            "reasoning_details": [{
+                "type": "reasoning.encrypted",
+                "id": "rs_gemini_call_Y2FsbF8x",
+                "data": "sig"
+            }]
         })]);
 
         assert!(sanitized[0].get("reasoning_content").is_none());
+        assert!(sanitized[0].get("reasoning_details").is_none());
         assert_eq!(sanitized[0]["name"], "read");
+    }
+
+    #[test]
+    fn sanitizer_preserves_gemini_call_thought_signature_ids() {
+        let sanitized = sanitize_input(vec![
+            json!({
+                "type": "reasoning",
+                "id": "rs_gemini_call_Y2FsbF8x",
+                "summary": [],
+                "encrypted_content": "thought-sig"
+            }),
+            json!({
+                "type": "function_call",
+                "id": "rs_gemini_call_Y2FsbF8x",
+                "call_id": "call_1",
+                "name": "read",
+                "arguments": "{}"
+            }),
+            json!({
+                "type": "reasoning",
+                "id": "rs_plain_123",
+                "summary": [],
+                "encrypted_content": "openai-enc"
+            }),
+        ]);
+
+        assert_eq!(sanitized[0]["id"], "rs_gemini_call_Y2FsbF8x");
+        assert_eq!(sanitized[0]["encrypted_content"], "thought-sig");
+        assert_eq!(sanitized[1]["id"], "rs_gemini_call_Y2FsbF8x");
+        assert!(sanitized[2].get("id").is_none());
     }
 
     #[test]

@@ -293,8 +293,9 @@ pub fn reasoning_efforts(base_url: &str, model: &str) -> &'static [&'static str]
 }
 
 /// Converts Responses-style input items into Chat Completions messages.
-/// Reasoning/thinking items are not replayable over this protocol and are
-/// dropped.
+/// Plain Responses/Anthropic thinking items are not replayable over this
+/// protocol and are dropped; preserved Chat Completions `reasoning_details`
+/// (such as Gemini `thoughtSignature` entries) ride on their assistant turn.
 pub fn messages_from_input(system_prompt: &str, input: &[Value]) -> Vec<Value> {
     messages(system_prompt, input, false)
 }
@@ -318,6 +319,9 @@ fn messages(system_prompt: &str, input: &[Value], replay: bool) -> Vec<Value> {
                     let mut message = json!({ "role": "assistant", "content": text });
                     if let Some(reasoning) = replayed_reasoning(item, replay) {
                         message["reasoning_content"] = json!(reasoning);
+                    }
+                    if let Some(details) = replayed_reasoning_details(item) {
+                        message["reasoning_details"] = Value::Array(details);
                     }
                     messages.push(message);
                 }
@@ -344,6 +348,7 @@ fn messages(system_prompt: &str, input: &[Value], replay: bool) -> Vec<Value> {
                     &mut messages,
                     call,
                     replayed_reasoning(item, replay),
+                    replayed_reasoning_details(item),
                     replay,
                 );
             }
@@ -414,28 +419,87 @@ fn replayed_reasoning(item: &Value, replay: bool) -> Option<&str> {
         .filter(|reasoning| replay && !reasoning.is_empty())
 }
 
+/// Encrypted `reasoning_details` a chat answer came with (such as Gemini
+/// `thoughtSignature` entries with `type: "reasoning.encrypted"` and
+/// `id: "rs_gemini_call_<b64>"`). Always replayed on the assistant turn when
+/// present so gateways can restore tool-call signatures.
+fn replayed_reasoning_details(item: &Value) -> Option<Vec<Value>> {
+    let details: Vec<Value> = item
+        .get("reasoning_details")
+        .and_then(Value::as_array)?
+        .iter()
+        .filter(|detail| is_encrypted_reasoning_detail(detail))
+        .cloned()
+        .collect();
+    (!details.is_empty()).then_some(details)
+}
+
+fn is_encrypted_reasoning_detail(detail: &Value) -> bool {
+    detail.get("type").and_then(Value::as_str) == Some("reasoning.encrypted")
+        && (detail
+            .get("data")
+            .and_then(Value::as_str)
+            .is_some_and(|data| !data.is_empty())
+            || detail
+                .get("id")
+                .and_then(Value::as_str)
+                .is_some_and(|id| !id.is_empty()))
+}
+
+fn push_encrypted_reasoning_detail(out: &mut Vec<Value>, detail: &Value) {
+    if is_encrypted_reasoning_detail(detail) && !out.contains(detail) {
+        out.push(detail.clone());
+    }
+}
+
+fn merge_reasoning_details(target: &mut Value, details: Vec<Value>) {
+    if details.is_empty() {
+        return;
+    }
+    if let Some(existing) = target
+        .get_mut("reasoning_details")
+        .and_then(Value::as_array_mut)
+    {
+        for detail in details {
+            if !existing.contains(&detail) {
+                existing.push(detail);
+            }
+        }
+    } else {
+        target["reasoning_details"] = Value::Array(details);
+    }
+}
+
 /// Parallel calls arrive as consecutive `function_call` items; the chat format
 /// wants them merged into a single assistant message's `tool_calls` array.
-/// With `with_text`, calls also join the answer text just before them: one
-/// message per answer, as servers that check replayed reasoning expect.
+/// With `with_text` (or when `reasoning_details` rides on the answer), calls
+/// also join the answer text just before them: one message per answer, so
+/// servers and signature mappers see text, calls, and thinking together.
 fn push_tool_call(
     messages: &mut Vec<Value>,
     call: Value,
     reasoning: Option<&str>,
+    reasoning_details: Option<Vec<Value>>,
     with_text: bool,
 ) {
     if let Some(last) = messages.last_mut() {
         if last.get("role").and_then(Value::as_str) == Some("assistant") {
             if let Some(calls) = last.get_mut("tool_calls").and_then(Value::as_array_mut) {
                 calls.push(call);
+                if let Some(details) = reasoning_details {
+                    merge_reasoning_details(last, details);
+                }
                 return;
             }
-            if with_text {
+            if with_text || last.get("reasoning_details").is_some() || reasoning_details.is_some() {
                 last["tool_calls"] = json!([call]);
                 if let Some(reasoning) =
                     reasoning.filter(|_| last.get("reasoning_content").is_none())
                 {
                     last["reasoning_content"] = json!(reasoning);
+                }
+                if let Some(details) = reasoning_details {
+                    merge_reasoning_details(last, details);
                 }
                 return;
             }
@@ -444,6 +508,9 @@ fn push_tool_call(
     let mut message = json!({ "role": "assistant", "content": Value::Null, "tool_calls": [call] });
     if let Some(reasoning) = reasoning {
         message["reasoning_content"] = json!(reasoning);
+    }
+    if let Some(details) = reasoning_details {
+        message["reasoning_details"] = Value::Array(details);
     }
     messages.push(message);
 }
@@ -474,6 +541,9 @@ struct StreamState {
     text: String,
     /// The answer's thinking, kept for servers that want it back.
     reasoning: String,
+    /// Encrypted reasoning blocks (e.g. Gemini `thoughtSignature` via
+    /// `reasoning.encrypted`), kept for verbatim replay on the assistant turn.
+    reasoning_details: Vec<Value>,
     think: ThinkSplitter,
     tool_calls: BTreeMap<u64, ToolCall>,
     usage: Option<Usage>,
@@ -702,32 +772,49 @@ fn handle_sse_data(
     }
     // DeepSeek-style `reasoning_content` and OpenRouter-style `reasoning`
     // carry streamed thinking text; OpenRouter-style `reasoning_details`
-    // carries it as typed parts (text, or summary for summarized thinking).
-    if let Some(reasoning) = delta
+    // carries typed parts (text, summary, and encrypted signatures such as
+    // Gemini's `thoughtSignature`, which must be preserved even alongside
+    // `reasoning_content`).
+    let reasoning_text = delta
         .get("reasoning_content")
         .or_else(|| delta.get("reasoning"))
         .and_then(Value::as_str)
+        .filter(|text| !text.is_empty());
+    if let Some(reasoning) = reasoning_text {
+        state.reasoning.push_str(reasoning);
+        emit(WireEvent::ReasoningDelta(reasoning.to_string()))?;
+    }
+    for detail in delta
+        .get("reasoning_details")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
     {
-        if !reasoning.is_empty() {
-            state.reasoning.push_str(reasoning);
-            emit(WireEvent::ReasoningDelta(reasoning.to_string()))?;
-        }
-    } else {
-        for detail in delta
-            .get("reasoning_details")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-        {
-            let text = match detail.get("type").and_then(Value::as_str) {
-                Some("reasoning.text") => detail.get("text"),
-                Some("reasoning.summary") => detail.get("summary"),
-                _ => None,
-            };
-            if let Some(text) = text.and_then(Value::as_str).filter(|t| !t.is_empty()) {
-                state.reasoning.push_str(text);
-                emit(WireEvent::ReasoningDelta(text.to_string()))?;
+        match detail.get("type").and_then(Value::as_str) {
+            Some("reasoning.text") if reasoning_text.is_none() => {
+                if let Some(text) = detail
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .filter(|t| !t.is_empty())
+                {
+                    state.reasoning.push_str(text);
+                    emit(WireEvent::ReasoningDelta(text.to_string()))?;
+                }
             }
+            Some("reasoning.summary") if reasoning_text.is_none() => {
+                if let Some(summary) = detail
+                    .get("summary")
+                    .and_then(Value::as_str)
+                    .filter(|t| !t.is_empty())
+                {
+                    state.reasoning.push_str(summary);
+                    emit(WireEvent::ReasoningDelta(summary.to_string()))?;
+                }
+            }
+            Some("reasoning.encrypted") => {
+                push_encrypted_reasoning_detail(&mut state.reasoning_details, detail);
+            }
+            _ => {}
         }
     }
     for call in delta
@@ -792,9 +879,15 @@ fn state_to_items(
         }));
     }
     // The thinking rides on the answer's first item, where `messages` finds
-    // it to send back (DeepSeek and others require that with tools).
-    if let Some(first) = items.first_mut().filter(|_| !state.reasoning.is_empty()) {
-        first["reasoning_content"] = json!(state.reasoning);
+    // it to send back (DeepSeek and others require that with tools; Gemini
+    // requires encrypted `reasoning_details` thought signatures on replay).
+    if let Some(first) = items.first_mut() {
+        if !state.reasoning.is_empty() {
+            first["reasoning_content"] = json!(state.reasoning);
+        }
+        if !state.reasoning_details.is_empty() {
+            first["reasoning_details"] = Value::Array(state.reasoning_details);
+        }
     }
     for item in &items {
         emit(WireEvent::ResponseItem(item.clone()))?;
@@ -844,13 +937,45 @@ pub fn completion_to_items(value: &Value) -> (Vec<Value>, Option<Usage>) {
                 )
             }));
         }
+        let mut reasoning_details = Vec::new();
+        let mut details_text = String::new();
+        for detail in message
+            .get("reasoning_details")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            match detail.get("type").and_then(Value::as_str) {
+                Some("reasoning.text") => {
+                    if let Some(text) = detail.get("text").and_then(Value::as_str) {
+                        details_text.push_str(text);
+                    }
+                }
+                Some("reasoning.summary") => {
+                    if let Some(summary) = detail.get("summary").and_then(Value::as_str) {
+                        details_text.push_str(summary);
+                    }
+                }
+                Some("reasoning.encrypted") => {
+                    push_encrypted_reasoning_detail(&mut reasoning_details, detail);
+                }
+                _ => {}
+            }
+        }
         let reasoning = message
             .get("reasoning_content")
             .or_else(|| message.get("reasoning"))
             .and_then(Value::as_str)
-            .filter(|reasoning| !reasoning.is_empty());
-        if let (Some(reasoning), Some(first)) = (reasoning, items.first_mut()) {
-            first["reasoning_content"] = json!(reasoning);
+            .filter(|reasoning| !reasoning.is_empty())
+            .map(str::to_string)
+            .or_else(|| (!details_text.is_empty()).then_some(details_text));
+        if let Some(first) = items.first_mut() {
+            if let Some(reasoning) = reasoning {
+                first["reasoning_content"] = json!(reasoning);
+            }
+            if !reasoning_details.is_empty() {
+                first["reasoning_details"] = Value::Array(reasoning_details);
+            }
         }
     }
     let usage = value.get("usage").map(usage_from_value);
@@ -1641,6 +1766,134 @@ mod tests {
                 reasoning_tokens: 0,
             })
         );
+    }
+
+    #[test]
+    fn gemini_encrypted_reasoning_details_round_trip_on_tool_calls() {
+        let sig_a = json!({
+            "type": "reasoning.encrypted",
+            "id": "rs_gemini_call_Y2FsbF8x",
+            "data": "c2lnbmF0dXJlLWE=",
+            "format": "google-gemini-v1",
+            "index": 0
+        });
+        let sig_b = json!({
+            "type": "reasoning.encrypted",
+            "id": "rs_gemini_call_Y2FsbF8y",
+            "data": "c2lnbmF0dXJlLWI=",
+            "format": "google-gemini-v1",
+            "index": 1
+        });
+        // Streamed response carrying both `reasoning_content` and encrypted
+        // `reasoning_details` alongside parallel tool calls (plus a duplicate
+        // encrypted delta to verify deduplication).
+        let sse = format!(
+            concat!(
+                "data: {{\"choices\":[{{\"index\":0,\"delta\":{{\"reasoning_content\":\"plan \",\"reasoning_details\":[{sig_a}]}},\"finish_reason\":null}}]}}\n\n",
+                "data: {{\"choices\":[{{\"index\":0,\"delta\":{{\"reasoning_details\":[{sig_a},{sig_b}],\"tool_calls\":[{{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{{\"name\":\"read\",\"arguments\":\"{{\\\"path\\\":\\\"a.rs\\\"}}\"}}}},{{\"index\":1,\"id\":\"call_2\",\"type\":\"function\",\"function\":{{\"name\":\"ls\",\"arguments\":\"{{}}\"}}}}]}},\"finish_reason\":\"tool_calls\"}}]}}\n\n",
+                "data: [DONE]\n\n"
+            ),
+            sig_a = sig_a,
+            sig_b = sig_b,
+        );
+        let mut reasoning = String::new();
+        let items = read_sse_stream(sse.as_bytes(), |event| {
+            if let WireEvent::ReasoningDelta(delta) = event {
+                reasoning.push_str(&delta);
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(reasoning, "plan ");
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0]["reasoning_details"], json!([sig_a, sig_b]));
+
+        // Simulate next turn history (even after non-replay models drop
+        // `reasoning_content`).
+        let mut history = vec![json!({
+            "role": "user",
+            "content": [{ "type": "input_text", "text": "inspect files" }]
+        })];
+        for mut item in items {
+            item.as_object_mut().unwrap().remove("reasoning_content");
+            history.push(item);
+        }
+        history.push(json!({
+            "type": "function_call_output",
+            "call_id": "call_1",
+            "output": "fn main() {}"
+        }));
+        history.push(json!({
+            "type": "function_call_output",
+            "call_id": "call_2",
+            "output": "a.rs"
+        }));
+
+        let body = request_body(&ChatRequest {
+            model: "gemini-2.5-pro",
+            system_prompt: "",
+            input: &history,
+            tools: &[],
+            max_output_tokens: 0,
+            reasoning_effort: "high",
+            thinking: thinking_for("https://www.lynshen.org/v1", "gemini-2.5-pro"),
+        });
+        let messages = body["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 4);
+        assert_eq!(messages[1]["role"], "assistant");
+        assert_eq!(messages[1]["tool_calls"].as_array().unwrap().len(), 2);
+        assert_eq!(messages[1]["reasoning_details"], json!([sig_a, sig_b]));
+        assert!(messages[1].get("reasoning_content").is_none());
+    }
+
+    #[test]
+    fn gemini_encrypted_reasoning_details_keep_text_and_tool_call_on_one_turn() {
+        let sig = json!({
+            "type": "reasoning.encrypted",
+            "id": "rs_gemini_call_Y2FsbF85",
+            "data": "dGhvdWdodC1zaWc=",
+            "format": "google-gemini-v1",
+            "index": 0
+        });
+        let completion = json!({
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": "Checking Cargo.toml.",
+                    "reasoning_details": [
+                        { "type": "reasoning.text", "text": "need to read" },
+                        sig
+                    ],
+                    "tool_calls": [{
+                        "id": "call_9",
+                        "type": "function",
+                        "function": { "name": "read", "arguments": "{\"path\":\"Cargo.toml\"}" }
+                    }]
+                },
+                "finish_reason": "tool_calls"
+            }]
+        });
+        let (items, _) = completion_to_items(&completion);
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0]["reasoning_details"], json!([sig]));
+
+        let mut history = vec![json!({
+            "role": "user",
+            "content": [{ "type": "input_text", "text": "check" }]
+        })];
+        history.extend(items);
+        history.push(json!({
+            "type": "function_call_output",
+            "call_id": "call_9",
+            "output": "ok"
+        }));
+
+        let messages = messages_from_input("", &history);
+        assert_eq!(messages.len(), 3);
+        assert_eq!(messages[1]["role"], "assistant");
+        assert_eq!(messages[1]["content"], "Checking Cargo.toml.");
+        assert_eq!(messages[1]["tool_calls"][0]["id"], "call_9");
+        assert_eq!(messages[1]["reasoning_details"], json!([sig]));
     }
 
     #[test]
