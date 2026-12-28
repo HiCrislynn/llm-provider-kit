@@ -426,6 +426,13 @@ fn sanitize_input_item(mut item: Value) -> Option<Value> {
         map.remove("is_error");
         map.remove("reasoning_content");
         map.remove("reasoning_details");
+        if map.get("type").and_then(Value::as_str) == Some("reasoning") {
+            // Gateway/relay streams attach reasoning metadata (such as `duration`) that
+            // strict Responses upstreams reject with HTTP 400 on replay.
+            for key in ["duration", "source", "started_at", "status", "text"] {
+                map.remove(key);
+            }
+        }
         drop_foreign_keys(map);
         for parts in ["content", "summary", "output"] {
             if let Some(Value::Array(parts)) = map.get_mut(parts) {
@@ -894,5 +901,40 @@ mod tests {
         let token = format!("header.{claims}.signature");
         assert_eq!(codex_account_id(&token), Some("acct_1".to_string()));
         assert_eq!(codex_account_id("not-a-jwt"), None);
+    }
+
+    #[test]
+    fn sanitize_input_strips_relay_reasoning_metadata() {
+        let items = vec![json!({
+            "type": "reasoning",
+            "id": "rs_123",
+            "summary": [{ "type": "summary_text", "text": "thinking" }],
+            "encrypted_content": "opaque",
+            "duration": 3,
+            "source": "relay",
+            "started_at": "2026-12-28T00:00:00Z",
+            "status": "completed",
+            "text": "raw reasoning",
+            "SSE-Keep-Alive": true
+        })];
+        let sanitized = sanitize_input(items);
+        assert_eq!(sanitized.len(), 1);
+        let obj = sanitized[0].as_object().expect("object");
+        for key in [
+            "id",
+            "duration",
+            "source",
+            "started_at",
+            "status",
+            "text",
+            "SSE-Keep-Alive",
+        ] {
+            assert!(!obj.contains_key(key), "should strip {key}: {obj:?}");
+        }
+        assert_eq!(
+            obj["summary"],
+            json!([{ "type": "summary_text", "text": "thinking" }])
+        );
+        assert_eq!(obj["encrypted_content"], json!("opaque"));
     }
 }
